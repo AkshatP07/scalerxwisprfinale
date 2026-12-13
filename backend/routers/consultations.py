@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 import uuid
 from datetime import datetime, timezone
@@ -26,7 +27,7 @@ from fastapi import (
 )
 from fastapi.responses import Response
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -35,12 +36,19 @@ from database import async_session_factory, get_session
 from models import (
     Brief,
     Case,
+    CaseFact,
     CaseParticipant,
+    CasePassage,
     Document,
     ConsentStatus,
     Consultation,
     ConsultationStatus,
     ConsultationType,
+    Task,
+    TaskPriority,
+    TaskSource,
+    TaskStatus,
+    TimelineEvent,
     TranscriptSegment,
     User,
 )
@@ -385,7 +393,11 @@ def _capture_started(c: Consultation) -> bool:
 
 
 def _serialize_consultation(c: Consultation, current_user_id: uuid.UUID) -> dict:
-    can_play_audio = c.advocate_id == current_user_id and bool(c.audio_path)
+    can_play_audio = (
+        c.advocate_id == current_user_id
+        and c.session_type == ConsultationType.FULL_RECORDING
+        and bool(c.audio_path)
+    )
     client_mode = c.session_type != ConsultationType.DICTATION
     declined = c.consent_status == ConsentStatus.DECLINED
     brief_ids = sorted(c.briefs, key=lambda b: b.created_at or datetime.min.replace(tzinfo=timezone.utc))
@@ -1521,6 +1533,278 @@ async def abandon_consultation(
     return _serialize_consultation(consult, current_user.id)
 
 
+@router.delete("/api/consultations/{consultation_id}")
+async def delete_consultation(
+    consultation_id: uuid.UUID,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Permanently delete a consultation and everything extracted from it (transcript, briefs, facts, timeline, passages, audio)."""
+    from services.retrieval import sync_case
+
+    check(current_user, "edit_cases")
+    consult = await _load_consultation(session, consultation_id, current_user)
+    case_id = consult.case_id
+
+    brief_ids = list(
+        (await session.execute(select(Brief.id).where(Brief.consultation_id == consult.id))).scalars().all()
+    )
+    seg_ids = list(
+        (await session.execute(select(TranscriptSegment.id).where(TranscriptSegment.consultation_id == consult.id)))
+        .scalars()
+        .all()
+    )
+    fact_query = select(CaseFact.id).where(CaseFact.consultation_id == consult.id)
+    if brief_ids:
+        fact_query = select(CaseFact.id).where(
+            (CaseFact.consultation_id == consult.id) | (CaseFact.brief_id.in_(brief_ids))
+        )
+    fact_ids = list((await session.execute(fact_query)).scalars().all())
+    timeline_ids = list(
+        (await session.execute(select(TimelineEvent.id).where(TimelineEvent.consultation_id == consult.id)))
+        .scalars()
+        .all()
+    )
+
+    passage_ids = [*seg_ids, *brief_ids, *fact_ids, *timeline_ids]
+    if passage_ids:
+        await session.execute(
+            delete(CasePassage).where(CasePassage.case_id == case_id, CasePassage.source_id.in_(passage_ids))
+        )
+
+    if fact_ids:
+        await session.execute(delete(CaseFact).where(CaseFact.id.in_(fact_ids)))
+    if timeline_ids:
+        await session.execute(delete(TimelineEvent).where(TimelineEvent.id.in_(timeline_ids)))
+    if brief_ids:
+        await session.execute(delete(Brief).where(Brief.id.in_(brief_ids)))
+    await session.execute(delete(TranscriptSegment).where(TranscriptSegment.consultation_id == consult.id))
+
+    if consult.audio_path:
+        for candidate in (consult.audio_path, os.path.join(settings.STORAGE_PATH, consult.audio_path)):
+            try:
+                if os.path.exists(candidate):
+                    os.remove(candidate)
+            except OSError:
+                pass
+
+    await session.delete(consult)
+    await log_event(
+        session,
+        user_id=current_user.id,
+        case_id=case_id,
+        action="consultation_deleted",
+        details={
+            "consultation_id": str(consultation_id),
+            "facts_deleted": len(fact_ids),
+            "timeline_deleted": len(timeline_ids),
+            "briefs_deleted": len(brief_ids),
+        },
+        request=request,
+    )
+    await session.commit()
+    try:
+        await sync_case(session, case_id)
+    except Exception:
+        logger.warning("sync_case failed after deleting consultation %s", consultation_id, exc_info=True)
+    return {
+        "deleted": True,
+        "consultation_id": str(consultation_id),
+        "facts_deleted": len(fact_ids),
+        "timeline_deleted": len(timeline_ids),
+    }
+
+
+def _split_wav_chunks(audio_bytes: bytes, chunk_seconds: int = 25) -> list[tuple[bytes, float]]:
+    """Split a RIFF/WAVE recording into <= 25s WAV chunks (staying under Sarvam's 30s limit)."""
+    import io
+    import wave
+
+    if len(audio_bytes) < 44 or audio_bytes[:4] != b"RIFF":
+        return [(audio_bytes, 0.0)]
+    try:
+        with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+            params = wf.getparams()
+            rate = params.framerate or 16000
+            frames_per_chunk = max(1, rate * chunk_seconds)
+            total_frames = wf.getnframes()
+            if total_frames <= frames_per_chunk:
+                return [(audio_bytes, 0.0)]
+            chunks: list[tuple[bytes, float]] = []
+            offset_frames = 0
+            while offset_frames < total_frames:
+                raw = wf.readframes(frames_per_chunk)
+                if not raw:
+                    break
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as out_wf:
+                    out_wf.setparams(params)
+                    out_wf.writeframes(raw)
+                chunks.append((buf.getvalue(), round(offset_frames / rate, 2)))
+                offset_frames += frames_per_chunk
+            return chunks or [(audio_bytes, 0.0)]
+    except Exception:
+        return [(audio_bytes, 0.0)]
+
+
+@router.post("/api/consultations/{consultation_id}/save-pending")
+async def save_pending_consultation_audio(
+    consultation_id: uuid.UUID,
+    request: Request,
+    file: Optional[UploadFile] = File(default=None),
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Save recorded audio inside the system when internet/speech fails, and create a pending Task linked to this consultation."""
+    consult = await _load_consultation(session, consultation_id, current_user)
+    if file is not None:
+        limit = int(settings.MAX_AUDIO_UPLOAD_MB) * 1024 * 1024
+        audio_bytes = await file.read(limit + 1)
+        if len(audio_bytes) >= 100 and len(audio_bytes) <= limit:
+            saved_rel = await storage.save_audio(
+                audio_bytes,
+                consultation_id=str(consult.id),
+                filename=file.filename or f"{consult.id}.wav",
+            )
+            consult.audio_path = saved_rel
+
+    if not consult.audio_path:
+        await _finalize_audio(session, consult)
+
+    consult.status = ConsultationStatus.FAILED
+    if not consult.ended_at:
+        consult.ended_at = datetime.now(timezone.utc)
+    consult.processing_error = "Pending transcription: waiting for internet connection."
+
+    marker = f"consultation:{consult.id}"
+    existing_task = (
+        await session.execute(
+            select(Task).where(
+                Task.case_id == consult.case_id,
+                Task.status != TaskStatus.COMPLETED,
+                Task.description.contains(marker),
+            )
+        )
+    ).scalar_one_or_none()
+    if existing_task is None:
+        task = Task(
+            case_id=consult.case_id,
+            title="Process saved consultation audio",
+            description=(
+                f"Audio is saved in the system ({marker}). "
+                "Open the consultation and click 'Process saved audio' once internet is back."
+            ),
+            assigned_to=current_user.id,
+            due_date=current_ist_date(),
+            status=TaskStatus.PENDING,
+            priority=TaskPriority.HIGH,
+            source=TaskSource.MANUAL,
+            ai_confirmed=True,
+        )
+        session.add(task)
+
+    await log_event(
+        session,
+        user_id=current_user.id,
+        case_id=consult.case_id,
+        action="consultation_saved_pending",
+        details={"consultation_id": str(consult.id), "audio_stored": bool(consult.audio_path)},
+        request=request,
+    )
+    await session.commit()
+    return {
+        "saved": True,
+        "consultation_id": str(consult.id),
+        "audio_stored": bool(consult.audio_path),
+        "task_created": existing_task is None,
+    }
+
+
+@router.post("/api/consultations/{consultation_id}/process-audio")
+async def process_saved_consultation_audio(
+    consultation_id: uuid.UUID,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Transcribe saved consultation audio (in <=25s chunks) once internet is back, complete the pending task, and generate summary."""
+    consult = await _load_consultation(session, consultation_id, current_user)
+    if not consult.audio_path or not await storage.file_exists(consult.audio_path):
+        raise HTTPException(status_code=404, detail="No saved audio found for this consultation.")
+
+    audio_bytes = await storage.read_file(consult.audio_path)
+    chunks = _split_wav_chunks(audio_bytes, chunk_seconds=25)
+    speech = get_speech_provider()
+    lang_hint = consult.consent_language or "hi"
+    dictation = consult.session_type == ConsultationType.DICTATION
+    items: list[dict] = []
+
+    for idx, (chunk, offset) in enumerate(chunks):
+        try:
+            stt_res = await asyncio.wait_for(
+                speech.transcribe_audio(chunk, language_hint=lang_hint, filename=f"part_{idx + 1}.wav"),
+                timeout=STT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=503, detail="Speech service timed out. Your audio is still saved; try again.")
+        if stt_res.error_kind == "unavailable":
+            raise HTTPException(
+                status_code=503,
+                detail="Internet or speech service is still unavailable. Your audio is safely saved; try again once connected.",
+            )
+        for s_res in stt_res.segments:
+            clean_orig = (s_res.original_text or "").strip()
+            if is_non_speech_or_error_text(clean_orig):
+                continue
+            translated = (s_res.translated_text or clean_orig).strip()
+            items.append(
+                {
+                    "speaker": "Advocate" if dictation else s_res.speaker,
+                    "language": s_res.language,
+                    "original_text": clean_orig[:MAX_SEGMENT_CHARS],
+                    "translated_text": translated[:MAX_SEGMENT_CHARS],
+                    "start_time": round(s_res.start_time + offset, 1),
+                    "end_time": round(s_res.end_time + offset, 1),
+                    "confidence": s_res.confidence,
+                    "snr_db": s_res.snr_db,
+                    "embedding": await _embed(translated),
+                }
+            )
+
+    if items:
+        await _append_segments(session, consult.id, items)
+
+    marker = f"consultation:{consult.id}"
+    pending_tasks = (
+        await session.execute(
+            select(Task).where(
+                Task.case_id == consult.case_id,
+                Task.status != TaskStatus.COMPLETED,
+                Task.description.contains(marker),
+            )
+        )
+    ).scalars().all()
+    for t in pending_tasks:
+        t.status = TaskStatus.COMPLETED
+
+    consult.processing_error = None
+    if consult.session_type != ConsultationType.FULL_RECORDING and consult.audio_path:
+        for candidate in (consult.audio_path, os.path.join(settings.STORAGE_PATH, consult.audio_path)):
+            try:
+                if os.path.exists(candidate):
+                    os.remove(candidate)
+            except OSError:
+                pass
+        consult.audio_path = None
+    await session.commit()
+
+    outcome = await run_stop_flow(
+        consultation_id, current_user.id, inline_wait=settings.STOP_INLINE_WAIT_SECONDS
+    )
+    return _stop_response(consultation_id, outcome)
+
+
 @router.post("/api/consultations/{consultation_id}/simulate")
 async def simulate_consultation(
     consultation_id: uuid.UUID,
@@ -2059,6 +2343,11 @@ async def stream_consultation_audio(
     """
     consult = await _load_consultation(session, consultation_id, current_user)
 
+    if consult.session_type != ConsultationType.FULL_RECORDING:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Audio export/playback is only available for Full Recording sessions.",
+        )
     if consult.advocate_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -2428,11 +2717,11 @@ async def consultation_websocket(
         clean_text = (stt_seg.original_text or "").strip()
         if is_non_speech_or_error_text(clean_text):
             state.elapsed = stt_seg.end_time + 0.5
-            if getattr(stt_seg, "reason", None) == "unavailable":
-                # No credit or quota, or an outage: tell the user once in a while (not for every chunk) and keep recording.
+            reason = getattr(stt_seg, "reason", None)
+            if reason in ("unavailable", "busy"):
                 state.unavailable_seen = True
                 now = time.monotonic()
-                if now - state.unavailable_notified_at > 30.0:
+                if now - state.unavailable_notified_at > 5.0:
                     state.unavailable_notified_at = now
                     saved = state.session_type == ConsultationType.FULL_RECORDING
                     await _ws_send(
@@ -2440,8 +2729,11 @@ async def consultation_websocket(
                         {
                             "type": "error",
                             "code": "transcription_unavailable",
-                            "reason": "unavailable",
-                            "message": MSG_UNAVAILABLE_SAVED if saved else MSG_UNAVAILABLE,
+                            "reason": reason,
+                            "message": (
+                                "Internet connection interrupted or speech service unavailable — retrying, please wait. "
+                                + ("Your audio is safely saved on this computer." if saved else "Keep speaking; audio is buffered locally.")
+                            ),
                         },
                     )
             elif stt_seg.quality_alert:

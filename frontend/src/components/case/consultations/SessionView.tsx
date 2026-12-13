@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { ArrowLeft, FileText, Loader2, Mic, ScrollText } from "lucide-react";
+import { ArrowLeft, FileText, Loader2, Mic, ScrollText, Trash2 } from "lucide-react";
 import { apiFetch, ApiError, errorMessage } from "@/lib/api";
 import { invalidate, useApi } from "@/lib/data";
 import { languageName } from "@/lib/languages";
@@ -56,7 +56,7 @@ export function SessionView({
   const confirm = useConfirm();
   const cap = useCapture();
   const audioRef = React.useRef<AudioHandle>(null);
-  const [busy, setBusy] = React.useState<null | "stop" | "retry" | "cancel">(null);
+  const [busy, setBusy] = React.useState<null | "stop" | "retry" | "cancel" | "delete" | "process">(null);
   const [summaryDirty, setSummaryDirty] = React.useState(false);
 
   const path = `/api/consultations/${consultationId}`;
@@ -151,6 +151,44 @@ export function SessionView({
     await run("cancel", () => apiFetch(`${path}/cancel`, { method: "POST", body: JSON.stringify({ reason: "Closed without capturing anything." }) }), () => "Session closed");
   };
 
+  const processSavedAudio = async () => {
+    setBusy("process");
+    try {
+      await apiFetch(`${path}/process-audio`, { method: "POST", timeoutMs: 180_000 });
+      await invalidate(api.consultations, api.detail, api.tasks);
+      await reload();
+      toast.success("Saved audio processed", { description: "Transcript and summary are ready." });
+    } catch (err) {
+      toast.error("Couldn't process saved audio", { description: errorMessage(err) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const deleteConsultation = async () => {
+    const ok = await confirm({
+      title: "Delete this consultation?",
+      description:
+        "This will permanently delete the recording, transcript, summary, and all facts and timeline events extracted from this consultation.",
+      confirmLabel: "Delete consultation",
+      tone: "danger",
+    });
+    if (!ok) return;
+    setBusy("delete");
+    try {
+      await apiFetch(path, { method: "DELETE" });
+      await invalidate(api.consultations, api.detail, api.facts, api.timeline);
+      toast.success("Consultation deleted", {
+        description: "Removed the consultation and all facts/timeline events extracted from it.",
+      });
+      onBack();
+    } catch (err) {
+      toast.error("Couldn't delete consultation", { description: errorMessage(err) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
   /* ---- loading and errors ---- */
   const back = (
     <Button variant="ghost" size="sm" onClick={() => void goBack()} className="-ml-2 mb-3">
@@ -222,10 +260,35 @@ export function SessionView({
           </div>
           <p className="mt-1 text-sm text-fg-subtle">{meta.join(" · ")}</p>
         </div>
+        {!readOnly && can.editDetails && c.status !== "recording" && (
+          <Button
+            variant="danger-ghost"
+            size="sm"
+            onClick={() => void deleteConsultation()}
+            loading={busy === "delete"}
+            disabled={!!busy}
+          >
+            <Trash2 />
+            Delete consultation
+          </Button>
+        )}
       </header>
 
       {/* ---- what needs attention ---- */}
       <div className="space-y-3 empty:hidden">
+        {c.has_audio && !hasWords && c.status !== "recording" && (
+          <Notice
+            tone="warning"
+            title="Saved audio is waiting to be processed"
+            action={
+              <Button variant="primary" size="sm" onClick={() => void processSavedAudio()} loading={busy === "process"} disabled={!!busy}>
+                <Mic /> Process saved audio
+              </Button>
+            }
+          >
+            This recording was saved in the system while offline. Once internet is back, click Process saved audio to transcribe it and generate the summary.
+          </Notice>
+        )}
         {status.key === "declined" && (
           <Notice
             tone="neutral"

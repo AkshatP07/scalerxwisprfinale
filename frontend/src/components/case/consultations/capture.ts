@@ -14,6 +14,7 @@
 
 import * as React from "react";
 import { apiFetch, ApiError, errorMessage, getStoredToken, getWsBaseUrl } from "@/lib/api";
+import { invalidate } from "@/lib/data";
 import { encodeWav } from "@/lib/voice";
 import {
   Chunker,
@@ -65,6 +66,7 @@ export interface CaptureSnapshot {
   failedParts: number;
   progress: { done: number; total: number } | null;
   error: string | null;
+  speechError: string | null;
   summary: DraftSummary | null;
   nothingCaptured: boolean;
 }
@@ -90,6 +92,7 @@ const IDLE: CaptureSnapshot = {
   failedParts: 0,
   progress: null,
   error: null,
+  speechError: null,
   summary: null,
   nothingCaptured: false,
 };
@@ -213,6 +216,8 @@ export class CaptureEngine {
 
   private ws: WebSocket | null = null;
   private wsDownSince = 0;
+  private speechErrorSince = 0;
+  private autoStoppedForDisconnect = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private closingWs = false;
@@ -354,6 +359,23 @@ export class CaptureEngine {
         this.set({ connection: "slow_route" });
       }
       if (down && (this.s.connection === "slow_route" || this.s.connection === "offline")) this.pump();
+      const disconnectedMs = Math.max(
+        down && this.wsDownSince ? now - this.wsDownSince : 0,
+        this.speechErrorSince ? now - this.speechErrorSince : 0,
+      );
+      if (this.s.phase === "capturing" && !this.autoStoppedForDisconnect && disconnectedMs >= 30_000) {
+        this.autoStoppedForDisconnect = true;
+        this.tap?.setEnabled(false);
+        this.tap?.stop();
+        this.tap = null;
+        this.set({
+          phase: "needs_attention",
+          mic: "none",
+          level: 0,
+          error:
+            "Disconnected for 30 seconds — recording stopped so audio stays within Sarvam's 30s limit. Process the audio now or save it as a pending task.",
+        });
+      }
     }
 
     // quality notices that nobody dismissed fade after a while
@@ -543,7 +565,11 @@ export class CaptureEngine {
     switch (msg.type) {
       case "segment": {
         const seg = msg.segment as SegmentItem | undefined;
-        if (seg) this.addSegments([seg]);
+        if (seg) {
+          this.addSegments([seg]);
+          this.speechErrorSince = 0;
+          if (this.s.speechError) this.set({ speechError: null });
+        }
         const qa = (msg.quality_alert as string | null | undefined) || (seg?.quality_alert ?? null);
         if (qa && !isOffRecordMarker(seg ?? ({ original_text: "" } as SegmentItem))) this.serverAlert(qa);
         break;
@@ -566,6 +592,15 @@ export class CaptureEngine {
         const message = typeof msg.message === "string" ? msg.message : "";
         if (code === "processing_failed") break; // reported by the message just before it
         if (code === "simulation_unavailable") this.set({ simulating: false });
+        if (code === "transcription_unavailable" || code === "transcription_failed") {
+          this.speechErrorSince = this.speechErrorSince || performance.now();
+          this.set({
+            speechError:
+              message ||
+              "Internet connection interrupted or speech service unavailable — retrying, please wait. Your audio is safely kept on this computer.",
+          });
+          break;
+        }
         if (message) this.serverAlert(message);
         break;
       }
@@ -697,6 +732,7 @@ export class CaptureEngine {
 
   /** Download everything captured on this computer as a WAV file. */
   saveAudio(): boolean {
+    if (this.s.sessionType !== "full_recording") return false;
     if (!this.retained.length) return false;
     const blob = pcmToWavBlob(this.retained.map((c) => c.pcm));
     const url = URL.createObjectURL(blob);
@@ -775,6 +811,66 @@ export class CaptureEngine {
     this.tap = null;
     this.set({ mic: "none", level: 0 });
     await this.requestSummary();
+  }
+
+  /** Process audio now: retry failed chunks if any, otherwise upload retained WAV and run process-audio. */
+  async processNow(): Promise<void> {
+    if (this.failed.length) {
+      this.retryFailed();
+      return;
+    }
+    if (!this.opts.consultationId) return;
+    this.set({ phase: "processing", error: null, level: 0 });
+    try {
+      if (this.retained.length) {
+        const form = new FormData();
+        const blob = pcmToWavBlob(this.retained.map((c) => c.pcm));
+        form.append("file", blob, `${this.opts.consultationId}.wav`);
+        await apiFetch(`/api/consultations/${this.opts.consultationId}/save-pending`, {
+          method: "POST",
+          body: form,
+          timeoutMs: 60_000,
+        });
+      }
+      const res = await apiFetch<DraftSummary>(`/api/consultations/${this.opts.consultationId}/process-audio`, {
+        method: "POST",
+        timeoutMs: 180_000,
+      });
+      this.onSummary(res ?? null);
+    } catch (err) {
+      this.set({
+        phase: "needs_attention",
+        error: errorMessage(err, "Couldn't process the audio right now. Check your internet and try again, or save for later."),
+      });
+    }
+  }
+
+  /** Save retained audio inside the system and create a pending Task linked to this consultation. */
+  async saveForLater(): Promise<boolean> {
+    if (!this.opts.consultationId) return false;
+    try {
+      const form = new FormData();
+      if (this.retained.length) {
+        const blob = pcmToWavBlob(this.retained.map((c) => c.pcm));
+        form.append("file", blob, `${this.opts.consultationId}.wav`);
+      }
+      await apiFetch(`/api/consultations/${this.opts.consultationId}/save-pending`, {
+        method: "POST",
+        body: form,
+        timeoutMs: 60_000,
+      });
+      await invalidate("/api/tasks", `/api/cases/${this.opts.caseId}`);
+      this.tap?.stop();
+      this.tap = null;
+      this.queue = [];
+      this.failed = [];
+      this.refreshCounts();
+      this.set({ phase: "done", mic: "none", level: 0, error: null });
+      return true;
+    } catch (err) {
+      this.set({ error: errorMessage(err, "Couldn't save the audio right now.") });
+      return false;
+    }
   }
 
   /** Finish even though some parts could not be delivered. */

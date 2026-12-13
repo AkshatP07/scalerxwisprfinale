@@ -252,9 +252,20 @@ export function LiveCapture({ onLeave }: { onLeave: () => void }) {
     if (ok) void engine?.finishAnyway();
   };
 
-  const onSave = () => {
-    if (engine?.saveAudio()) toast.success("Audio saved to this computer");
-    else toast.error("There's no audio to save");
+  const [savingLater, setSavingLater] = React.useState(false);
+  const onSaveForLater = async () => {
+    if (!engine) return;
+    setSavingLater(true);
+    try {
+      const ok = await engine.saveForLater();
+      if (ok) {
+        toast.success("Audio saved in system", {
+          description: "Added a pending task to process this consultation once internet is back.",
+        });
+      }
+    } finally {
+      setSavingLater(false);
+    }
   };
 
   const dur = clock(s.seconds);
@@ -371,6 +382,25 @@ export function LiveCapture({ onLeave }: { onLeave: () => void }) {
           </Notice>
         )}
 
+        {isMic && s.phase === "capturing" && (s.speechError || s.connection === "reconnecting" || s.connection === "offline" || s.connection === "slow_route") && (
+          <Notice
+            tone="warning"
+            icon={<WifiOff />}
+            title={
+              s.speechError
+                ? "Speech service / internet issue — retrying, please wait"
+                : s.connection === "reconnecting"
+                  ? "Internet connection interrupted — retrying, please wait"
+                  : s.connection === "slow_route"
+                    ? "Live captions are slower — using backup route"
+                    : "Connection offline — audio is being kept on this computer"
+            }
+          >
+            {s.speechError ||
+              "You can keep speaking without stopping. Nothing is lost — audio is buffered locally and will sync when the connection recovers."}
+          </Notice>
+        )}
+
         {s.alert && !s.offRecord && s.phase === "capturing" && (
           <Notice tone="warning" icon={<AlertTriangle />} title={`Audio check · ${clock(s.alert.at)}`} onDismiss={() => engine?.dismissAlert()}>
             {s.alert.message}
@@ -380,23 +410,30 @@ export function LiveCapture({ onLeave }: { onLeave: () => void }) {
         {s.phase === "needs_attention" && (
           <Notice
             tone="warning"
-            title={s.failedParts > 1 ? `${s.failedParts} parts of the audio couldn't be sent` : "Part of the audio couldn't be sent"}
+            title={
+              s.failedParts > 1
+                ? `${s.failedParts} parts of the audio couldn't be processed`
+                : "Recording stopped — audio is ready to process"
+            }
             action={
               <div className="flex flex-wrap items-center justify-end gap-2">
-                <Button variant="secondary" size="xs" onClick={() => engine?.retryFailed()}>
-                  <RotateCw /> Try again
+                <Button variant="primary" size="xs" onClick={() => void engine?.processNow()} disabled={savingLater}>
+                  <RotateCw /> Process audio now
                 </Button>
-                <Button variant="secondary" size="xs" onClick={onSave}>
-                  <HardDriveDownload /> Save audio
+                <Button variant="secondary" size="xs" onClick={() => void onSaveForLater()} loading={savingLater}>
+                  <HardDriveDownload /> Save for later (add task)
                 </Button>
-                <Button variant="danger-ghost" size="xs" onClick={() => void onFinishAnyway()}>
+                <Button variant="danger-ghost" size="xs" onClick={() => void onFinishAnyway()} disabled={savingLater}>
                   Finish anyway
                 </Button>
               </div>
             }
           >
-            {s.kind === "file" ? "The rest of the recording was transcribed." : "Your audio is safe on this computer. Check the connection and try again."}
-            {s.error ? ` ${s.error}` : ""}
+            {s.error
+              ? s.error
+              : s.kind === "file"
+                ? "The rest of the recording was transcribed."
+                : "Your audio is safely stored. Process it now if internet is back, or save it in the system as a pending task."}
           </Notice>
         )}
 

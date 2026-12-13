@@ -108,8 +108,13 @@ Close, reopen, move to trash, restore, or erase permanently (typed confirmation)
 
 **Consultations.** Record a consultation after taking the client's consent (shown in the client's language), dictate
 notes, or upload audio. The transcript keeps speaker, language and time for every line and can be corrected; it reads
-as one document and downloads as text or Word. Stopping a session prepares one coherent **summary**; the advocate
-edits and confirms it, and only then is the **case brief** prepared.
+as one document and downloads as text or Word. If the internet or speech service drops for 30 seconds while recording,
+the session stops automatically to keep audio within Sarvam's 30-second chunk limit, buffers the recording inside the
+system (never allowing audio export in live-transcript mode), and lets you **Process audio now** or **Save for later**
+as a pending task linked to that consultation so it can be transcribed in chunks once connectivity returns. Deleting a
+consultation removes its transcript, summary, extracted facts, timeline events and search passages together. Stopping a
+session prepares one coherent **summary**; the advocate edits and confirms it, and only then is the **case brief**
+prepared.
 
 **Case brief and facts.** The brief has parties, key facts, claims, evidence and documents, dates, legal issues,
 points still to confirm, questions for the client and suggested next steps. Each item says whether the client stated
