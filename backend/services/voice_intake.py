@@ -748,8 +748,8 @@ async def fill_form(form: str, transcript: str, language: Optional[str] = None) 
             logger.warning("voice_fill llm_raw_fields form=%s local=%s fields=%s", form, is_local, raw_fields)
             fields = _validate(form, res.data.fields, text, lang, strict_grounding=is_local)
         else:
-            report_fail_open("voice_fill", "gemini_failed", "QUALITY", res.error)
-            raise VoiceFillError("Couldn't read that right now. Try again, or type it in.", 503)
+            report_fail_open("voice_fill", "llm_failed_using_rules", "QUALITY", res.error)
+            fields = _demo_fill(form, text, lang)
     else:
         fields = _demo_fill(form, text, lang)
         logger.warning("voice_fill demo_fields form=%s fields=%s", form, {k: v.value for k, v in fields.items()})

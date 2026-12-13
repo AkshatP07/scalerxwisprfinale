@@ -161,15 +161,25 @@ async def reconcile_parties(
     await session.flush()
 
     # 5. Rerun the full extraction pipeline (snapshot, facts, candidate timeline, suggested tasks).
-    result = await confirm_summary_and_extract_snapshot(
-        session=session,
-        brief_id=brief.id,
-        actor_user_id=actor.id,
-        actor=actor,
-        source="manual",
-        note=f"Rerun after party {action}: {src} -> {dst}",
-        force=True,
-    )
+    # If the LLM extraction step fails or times out, fall back to the deterministic replacements already applied.
+    try:
+        result = await confirm_summary_and_extract_snapshot(
+            session=session,
+            brief_id=brief.id,
+            actor_user_id=actor.id,
+            actor=actor,
+            source="manual",
+            note=f"Rerun after party {action}: {src} -> {dst}",
+            force=True,
+        )
+    except Exception as exc:
+        logger.warning("party_reconcile re-extraction failed, using deterministic fallback: %r", exc)
+        result = {
+            "brief_id": str(brief.id),
+            "summary_status": brief.summary_status,
+            "summary": brief.summary,
+            "degraded": True,
+        }
 
     # 6. Guarantee canonical party list after LLM re-extraction (never re-introduce `src`).
     await session.refresh(brief)
